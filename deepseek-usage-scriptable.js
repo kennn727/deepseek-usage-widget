@@ -1,13 +1,15 @@
 // DeepSeek 余额与 Token 用量 — Scriptable 主屏幕小组件
 //
 // 数据来源
-//   余额：DeepSeek 官方接口 GET https://api.deepseek.com/user/balance
-//        需要 API Key（sk-...）。
+//   余额：优先用官方接口 GET https://api.deepseek.com/user/balance（需要 API Key）；
+//        没填 API Key 时，用平台 userToken 读取 /api/v0/users/get_user_summary 的钱包余额。
+//        所以只填平台 userToken 也能同时查看余额和 Token 用量。
 //   用量：DeepSeek 网页控制台内部接口
 //        GET https://platform.deepseek.com/api/v0/usage/amount?month=…&year=…&tz=…
 //        这是一个未公开的网页接口，API Key 不能调用它，需要平台 userToken。
 //
-// 第一次使用：在 Scriptable 里直接运行本脚本，按提示输入两项凭据。
+// 第一次使用：在 Scriptable 里直接运行本脚本，按提示输入平台 userToken 即可。
+// API Key 是可选的（有的话会优先用官方余额接口）。两项都填也可以。
 // 凭据只保存在本机 Scriptable 的 Keychain 里，不会写进缓存或显示在小组件中。
 // 如何取得平台 userToken：
 //   1. 用电脑浏览器登录 https://platform.deepseek.com
@@ -156,6 +158,44 @@ function parseBalancePayload(payload) {
     };
 }
 
+function parsePlatformBalancePayload(payload) {
+    if (!payload || typeof payload !== "object") throw new Error("平台余额接口返回格式异常");
+    const code = payload.code === undefined ? 0 : Number(payload.code);
+    if (code !== 0) {
+        if (code === 40002 || code === 40003) throw new Error("平台 Token 已失效，请重新设置");
+        throw new Error(payload.msg || ("平台余额接口返回 code " + code));
+    }
+    const data = payload.data;
+    if (!data || typeof data !== "object") throw new Error("平台余额接口没有返回 data");
+    const bizCode = data.biz_code === undefined ? 0 : Number(data.biz_code);
+    if (bizCode !== 0) {
+        if (bizCode === 40002 || bizCode === 40003) throw new Error("平台 Token 已失效，请重新设置");
+        throw new Error(data.biz_msg || ("平台余额接口返回 biz_code " + bizCode));
+    }
+    const biz = data.biz_data;
+    if (!biz || typeof biz !== "object") throw new Error("平台余额接口没有返回 biz_data");
+    const wallets = {};
+    const add = (list, field) => {
+        if (!Array.isArray(list)) return;
+        list.forEach((item) => {
+            if (!item) return;
+            const currency = String(item.currency || "CNY").toUpperCase();
+            const amount = Number(item.balance);
+            if (!Number.isFinite(amount)) return;
+            if (!wallets[currency]) wallets[currency] = { toppedUp: 0, granted: 0 };
+            wallets[currency][field] += amount;
+        });
+    };
+    add(biz.normal_wallets, "toppedUp");
+    add(biz.bonus_wallets, "granted");
+    const keys = Object.keys(wallets);
+    if (keys.length === 0) throw new Error("平台余额接口没有返回钱包");
+    const currency = keys.find((k) => wallets[k].toppedUp + wallets[k].granted > 0) || keys[0];
+    const w = wallets[currency];
+    const total = w.toppedUp + w.granted;
+    return { isAvailable: total > 0, currency, total, granted: w.granted, toppedUp: w.toppedUp };
+}
+
 function emptyUsage() {
     return { hit: 0, miss: 0, output: 0, requests: 0 };
 }
@@ -272,6 +312,18 @@ async function fetchBalance(apiKey) {
     return parseBalancePayload(parseJsonOrThrow(res.text, "余额接口"));
 }
 
+async function fetchPlatformBalance(userToken) {
+    const res = await httpGetText("https://platform.deepseek.com/api/v0/users/get_user_summary", {
+        "Authorization": "Bearer " + userToken,
+        "Accept": "application/json",
+        "x-client-platform": "web",
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    });
+    if (res.status === 401 || res.status === 403) throw new Error("平台 Token 已失效，请重新设置");
+    if (res.status !== 200) throw new Error("平台余额接口 HTTP " + res.status);
+    return parsePlatformBalancePayload(parseJsonOrThrow(res.text, "平台余额接口"));
+}
+
 async function fetchUsage(userToken, now) {
     const month = now.getMonth() + 1;
     const year = now.getFullYear();
@@ -301,12 +353,19 @@ async function collectData() {
     const apiKey = getSecret(API_KEY_STORE), token = getSecret(PLATFORM_TOKEN_STORE);
     const jobs = [];
 
-    if (!apiKey) {
-        result.balanceError = "未配置 API Key";
+    if (!apiKey && !token) {
+        result.balanceError = "未配置 API Key 或平台 userToken";
     } else {
         jobs.push((async () => {
             try {
-                const b = await fetchBalance(apiKey);
+                let b = null, lastError = null;
+                if (apiKey) {
+                    try { b = await fetchBalance(apiKey); } catch (e) { lastError = e; }
+                }
+                if (!b && token) {
+                    try { b = await fetchPlatformBalance(token); } catch (e) { lastError = e; }
+                }
+                if (!b) throw lastError || new Error("未获取余额");
                 result.balance = b;
                 result.balanceAt = Date.now();
                 previous.balance = { at: result.balanceAt, data: b };
@@ -577,8 +636,8 @@ async function editCredentials(firstRun) {
     const alert = new Alert();
     alert.title = "DeepSeek 小组件凭据";
     alert.message = firstRun
-        ? "API Key（sk-...）用于查询余额。\n平台 userToken 用于查询 Token 用量（登录 platform.deepseek.com 后，在浏览器 Console 读取 localStorage.userToken 的 value）。\n两项只保存在本机 Keychain。"
-        : "留空的字段会保持当前值。\n两项只保存在本机 Keychain。";
+        ? "只填平台 userToken 即可查询余额和 Token 用量。\nAPI Key（sk-...）可选：填了会优先用官方余额接口。\n平台 userToken 登录 platform.deepseek.com 后，在浏览器 Console 读取 localStorage.userToken 的 value。\n两项只保存在本机 Keychain。"
+        : "留空的字段会保持当前值。\n只填平台 userToken 也能同时查看余额和 Token 用量。\n两项只保存在本机 Keychain。";
     alert.addSecureTextField("DeepSeek API Key（sk-...）", "");
     alert.addSecureTextField("平台 userToken", "");
     alert.addAction("保存");
@@ -593,7 +652,7 @@ async function editCredentials(firstRun) {
     if (!saved && !getSecret(API_KEY_STORE) && !getSecret(PLATFORM_TOKEN_STORE)) {
         const a = new Alert();
         a.title = "还没有凭据";
-        a.message = "请至少填写 API Key（查询余额）或平台 userToken（查询用量）。";
+        a.message = "请填写平台 userToken。\nAPI Key 是可选项，可以不填。";
         a.addAction("知道了");
         await a.presentAlert();
         return false;
